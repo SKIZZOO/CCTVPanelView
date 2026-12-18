@@ -37,6 +37,40 @@ class WebSecurityTests(unittest.TestCase):
         connection.close()
         return result
 
+    def test_alert_metadata_and_exact_media_selection(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            alarms = root / "alarms"
+            alarms.mkdir()
+            self.main.app_settings = {"recording_dir": folder}
+            entries = []
+            for n in (1, 2):
+                path = alarms / f"clip{n}.mp4"
+                path.write_bytes(bytes([n]) * 2048)
+                entries.append(dict(id=f"alert_ABCD_{n}", unique_id="ABCD", video_path=str(path),
+                                    video_ready=True, private_note="internal", confidence=0))
+            self.main.alert_manager = SimpleNamespace(lock=threading.Lock(), alerts_list=entries,
+                                                     recording_dir=str(alarms), snapshot_dir=str(alarms))
+            _, _, body = self.request("GET", "/api/alerts", authorized=True)
+            data = json.loads(body)["alerts"]
+            self.assertNotIn(b"video_path", body)
+            self.assertNotIn(b"internal", body)
+            for n, alert in enumerate(data, 1):
+                self.assertEqual(self.request("GET", alert["video_url"], authorized=True)[2], bytes([n]) * 2048)
+            self.assertEqual(self.request("GET", "/api/alert_video/ABCD", authorized=True)[0], 404)
+            entries.pop()
+            self.assertEqual(self.request("GET", "/api/alert_video/ABCD", authorized=True)[0], 200)
+            entries[0]["video_path"] = str(root / "other" / "outside.mp4")
+            Path(entries[0]["video_path"]).parent.mkdir()
+            Path(entries[0]["video_path"]).write_bytes(b"x" * 2048)
+            self.assertEqual(self.request("GET", data[0]["video_url"], authorized=True)[0], 404)
+
+    def test_recording_failure_reaches_browser(self):
+        self.main.active_workers["cam"] = SimpleNamespace(is_recording=False, start_recording=lambda: None)
+        status, _, body = self.request("POST", "/api/record", {"id": "cam", "action": "start"}, True)
+        self.assertEqual(status, 200)
+        self.assertFalse(json.loads(body)["success"])
+
     def test_private_routes_require_authentication(self):
         for route in ("/api/cameras", "/api/status", "/api/alerts", "/api/recordings", "/qr",
                       "/snapshot/cam", "/stream/cam", "/api/alert_image/id", "/api/alert_video/id",
@@ -79,6 +113,26 @@ class WebSecurityTests(unittest.TestCase):
         self.assertEqual(self.request("POST", "/api/session", {}, False, {"Content-Length": "-1"})[0], 413)
         self.assertEqual(self.request("POST", "/api/session", {"token": "x" * 17000})[0], 413)
         self.assertEqual(self.request("POST", "/api/record", {"id": [], "action": 1}, True)[0], 400)
+
+    def test_malformed_origin_and_ambiguous_framing_are_rejected(self):
+        self.assertEqual(self.request("POST", "/api/session", {}, headers={"Origin": "http://[invalid"})[0], 403)
+        self.assertEqual(self.request("POST", "/api/session", {}, headers={"Transfer-Encoding": "chunked"})[0], 400)
+
+    def test_configured_archive_folder_lists_and_serves_the_same_recording(self):
+        with tempfile.TemporaryDirectory() as folder:
+            self.main.app_settings = {"recording_dir": folder}
+            Path(folder, "alarms").mkdir()
+            Path(folder, "custom.mp4").write_bytes(b"configured-video")
+            Path(folder, "alarms", "alarm.mp4").write_bytes(b"alarm-video")
+            status, _, body = self.request("GET", "/api/recordings", authorized=True)
+            self.assertEqual(status, 200)
+            clips = json.loads(body)["recordings"]
+            self.assertEqual({clip["name"] for clip in clips}, {"custom.mp4", "alarm.mp4"})
+            for clip in clips:
+                status, _, body = self.request("GET", clip["url"], authorized=True)
+                self.assertEqual(status, 200)
+                self.assertIn(body, (b"configured-video", b"alarm-video"))
+            del self.main.app_settings
 
     def test_hostile_numeric_inputs(self):
         for value in ("bad", "NaN", "Infinity", "-1", "1000000000000000000000000"):

@@ -279,12 +279,20 @@ class SleekAlertNotification(QFrame):
 
     def mousePressEvent(self, event):
         if event.button() == Qt.MouseButton.LeftButton:
+            event.accept()
             self._on_action_clicked()
+            return
         super().mousePressEvent(event)
 
     def _on_action_clicked(self):
-        self.action_clicked.emit(self.alert_entry)
+        if self.is_closing:
+            return
+        entry = dict(self.alert_entry)
         self.dismiss()
+        # A receiver can open a nested event loop (the player) during emit.
+        # The fade-out may delete this widget while that loop is running.
+        # Never touch the widget after notifying receivers.
+        self.action_clicked.emit(entry)
 
     def update_video_ready(self, video_path: str, raw_path: str = ""):
         """Dynamically updates the toast alert entry and button when video encoding completes."""

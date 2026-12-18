@@ -3287,7 +3287,7 @@ class MainWindow(QMainWindow):
         self.active_alert_toast = toast
 
         toast.action_clicked.connect(lambda ae: self._on_toast_action_clicked(ae))
-        toast.dismissed.connect(self._on_toast_dismissed)
+        toast.dismissed.connect(lambda: self._on_toast_dismissed(toast))
 
         margin_right = 24
         margin_top = 60 if (hasattr(self, "top_bar") and self.top_bar and self.top_bar.isVisible()) else 18
@@ -3299,8 +3299,9 @@ class MainWindow(QMainWindow):
         """Routes user directly to video playback when toast action is clicked."""
         self.open_video_player(alert_entry)
 
-    def _on_toast_dismissed(self):
-        self.active_alert_toast = None
+    def _on_toast_dismissed(self, toast=None):
+        if toast is None or self.active_alert_toast is toast:
+            self.active_alert_toast = None
 
     def _reposition_alarm_toast(self):
         """Positions the floating alert toast and floating exit fullscreen button without altering grid layout."""

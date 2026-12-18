@@ -1369,6 +1369,17 @@ WORKSTATION_WEB_APP_HTML = """<!DOCTYPE html>
     <script>
         let cameras = [];
         let alerts = [];
+        const dismissedAlerts = new Set();
+        function dismissAlert(id) {
+            dismissedAlerts.add(id);
+            alerts = alerts.filter(a => a.id !== id);
+            updateAlertsView();
+        }
+        function updateAlertsView() {
+            document.getElementById('alertCountBadge').innerText = `${alerts.length} Events`;
+            document.getElementById('tabBtnAlerts').innerText = `Alerts (${alerts.length})`;
+            renderAlertsFeed();
+        }
         let currentLayout = '2x2';
         let selectedCamId = null;
         let nightColorActive = false;
@@ -1598,14 +1609,16 @@ WORKSTATION_WEB_APP_HTML = """<!DOCTYPE html>
                 const res = await fetch('/api/alerts?limit=50');
                 if (res.ok) {
                     const data = await res.json();
-                    const newAlerts = data.alerts || [];
+                    const incoming = data.alerts || [];
+                    for (const id of dismissedAlerts) {
+                        if (!incoming.some(a => a.id === id)) dismissedAlerts.delete(id);
+                    }
+                    const newAlerts = incoming.filter(a => !dismissedAlerts.has(a.id));
                     if (newAlerts.length > 0 && alerts.length > 0 && newAlerts[0].id !== alerts[0].id) {
                         showToastAlert(newAlerts[0]);
                     }
                     alerts = newAlerts;
-                    document.getElementById('alertCountBadge').innerText = `${alerts.length} Events`;
-                    document.getElementById('tabBtnAlerts').innerText = `Alerts (${alerts.length})`;
-                    renderAlertsFeed();
+                    updateAlertsView();
                 }
             } catch (e) {
                 console.error('Fetch alerts error:', e);
@@ -1627,7 +1640,7 @@ WORKSTATION_WEB_APP_HTML = """<!DOCTYPE html>
 
                 card.innerHTML = html`
                     <div class="alert-card-row1">
-                        <span class="alert-type-pill ${tagColor}">● ${a.label || 'ALERT'} (${Math.round((a.confidence || 0.85) * 100)}%)</span>
+                        <span class="alert-type-pill ${tagColor}">● ${a.label || 'ALERT'} (${Math.round((a.confidence ?? 0) * 100)}%)</span>
                         <span class="alert-lens-badge">${a.lens || 'L1'}</span>
                         <span class="alert-time">${a.time_short || (a.timestamp ? a.timestamp.split(' ')[1] : '')}</span>
                         <button class="alert-dismiss-btn" onclick="dismissAlert(${jsArg(a.id)})">✕</button>
@@ -1638,11 +1651,11 @@ WORKSTATION_WEB_APP_HTML = """<!DOCTYPE html>
                         <img class="alert-thumb-img" src="${snapUrl}" alt="Snap" onclick="openSnapshotUrl(${jsArg(snapUrl)})" />
                         <div class="alert-media-info">
                             <span class="alert-cam-name">${a.camera_name || 'Camera'}</span>
-                            <span class="alert-clip-badge">Video Clip Available</span>
+                            <span class="alert-clip-badge">${a.has_video ? 'Video clip' : a.video_recording ? 'Recording...' : 'No clip'}</span>
                         </div>
                     </div>
                     <div class="alert-card-actions">
-                        <button class="alert-btn-play" onclick="openPlayerModal(${jsArg(a.id)})">Play Clip</button>
+                        <button class="alert-btn-play" ${a.has_video ? '' : 'disabled'} onclick="openPlayerModal(${jsArg(a.id)})">Play Clip</button>
                         <button class="alert-btn-snap" onclick="openSnapshotUrl(${jsArg(snapUrl)})">Snapshot</button>
                     </div>
                 `;
@@ -1658,7 +1671,7 @@ WORKSTATION_WEB_APP_HTML = """<!DOCTYPE html>
 
             const modal = document.getElementById('videoPlayerModal');
             document.getElementById('playerModalCam').innerText = `${alertObj.camera_name} • ${alertObj.lens || 'Main Stream'}`;
-            document.getElementById('playerModalBadge').innerText = `${alertObj.label} (${Math.round((alertObj.confidence || 0.85) * 100)}%)`;
+            document.getElementById('playerModalBadge').innerText = `${alertObj.label} (${Math.round((alertObj.confidence ?? 0) * 100)}%)`;
 
             const vidUrl = mediaUrl(alertObj.video_url) || `/api/alert_video/${encodeURIComponent(alertObj.unique_id)}`;
             const videoEl = document.getElementById('playerVideoEl');
@@ -1745,7 +1758,7 @@ WORKSTATION_WEB_APP_HTML = """<!DOCTYPE html>
 
         function showToastAlert(a) {
             const toast = document.getElementById('alertToast');
-            document.getElementById('toastMessage').innerText = `${a.label} (${Math.round((a.confidence || 0.85)*100)}%) on ${a.camera_name}`;
+            document.getElementById('toastMessage').innerText = `${a.label} (${Math.round((a.confidence ?? 0)*100)}%) on ${a.camera_name}`;
             toast.classList.add('show');
             activePlayerAlert = a;
             setTimeout(() => toast.classList.remove('show'), 6000);
@@ -1761,11 +1774,12 @@ WORKSTATION_WEB_APP_HTML = """<!DOCTYPE html>
         async function toggleRecTile(streamId) {
             try {
                 const res = await fetch(`/api/record?id=${encodeURIComponent(streamId)}&action=toggle`, { method: 'POST', headers: {'Content-Type': 'application/json'}, body: '{}' });
-                if (res.ok) {
-                    fetchCameras();
-                }
+                if (!res.ok) throw new Error();
+                const result = await res.json();
+                if (!result.success) alert(result.message || 'Recording command failed.');
+                fetchCameras();
             } catch (e) {
-                console.error(e);
+                alert('Could not confirm recording status. Check the connection.');
             }
         }
 
@@ -1973,6 +1987,9 @@ class StreamingRequestHandler(BaseHTTPRequestHandler):
 
     def _read_json_body(self):
         try:
+            if self.headers.get("Transfer-Encoding") or len(self.headers.get_all("Content-Length", [])) > 1:
+                self.send_error(400, "Ambiguous request framing")
+                return None
             length = int(self.headers.get("Content-Length", "0"))
             if length < 0 or length > 16384:
                 self.send_error(413, "Request body too large")
@@ -2098,7 +2115,11 @@ class StreamingRequestHandler(BaseHTTPRequestHandler):
         # JSON-only requests and same-origin cookies prevent cross-site form commands.
         origin = self.headers.get("Origin")
         if origin:
-            parsed_origin = urllib.parse.urlsplit(origin)
+            try:
+                parsed_origin = urllib.parse.urlsplit(origin)
+            except ValueError:
+                self.send_error(403, "Invalid command origin")
+                return
             if parsed_origin.scheme not in ("http", "https") or parsed_origin.netloc != self.headers.get("Host"):
                 self.send_error(403, "Cross-origin command rejected")
                 return
@@ -2316,10 +2337,10 @@ class StreamingRequestHandler(BaseHTTPRequestHandler):
     def _serve_recording_file(self, filename: str):
         # Reject drive-relative paths and NTFS streams as well as directory traversal.
         if (not filename or any(c in filename for c in ("..", "/", "\\", ":"))
-                or not filename.lower().endswith(".mp4")):
+                or "\x00" in filename or filename.lower().startswith(("tmp_", ".tmp")) or not filename.lower().endswith(".mp4")):
             self.send_error(400, "Invalid recording filename")
             return
-        for folder in ["recordings", os.path.join("recordings", "alarms")]:
+        for folder in self.app.recording_folders():
             base = os.path.realpath(folder)
             candidate = os.path.realpath(os.path.join(base, filename))
             if os.path.commonpath([base, candidate]) == base and os.path.isfile(candidate):
@@ -2327,72 +2348,77 @@ class StreamingRequestHandler(BaseHTTPRequestHandler):
                 return
         self.send_error(404, "Recording file not found")
 
-    def _serve_alert_image(self, unique_id: str):
+    def _alert_media(self, identifier, snapshot=False):
         mgr = getattr(self.app.main_window, "alert_manager", None)
-        if not mgr:
-            self.send_error(404, "AlertManager not active")
-            return
-
-        target_path = None
+        if not mgr or not identifier:
+            return None
         with mgr.lock:
-            for a in mgr.alerts_list:
-                if a.get("unique_id") == unique_id and a.get("snapshot_path") and os.path.exists(a["snapshot_path"]):
-                    target_path = a["snapshot_path"]
-                    break
+            entries = [dict(a) for a in mgr.alerts_list if a.get("id") == identifier]
+            if not entries:
+                entries = [dict(a) for a in mgr.alerts_list if a.get("unique_id") == identifier]
+        # Never guess between older incidents with the same short ID.
+        if len(entries) != 1:
+            return None
+        entry = entries[0]
+        if not snapshot and entry.get("video_recording") and not entry.get("video_ready"):
+            return None
+        if snapshot:
+            folder = getattr(mgr, "snapshot_dir", None)
+            if not folder:
+                return None
+            roots = [folder]
+            if os.path.basename(folder).lower() == "alarms":
+                roots.append(os.path.dirname(folder))
+            keys = ("snapshot_path",)
+            extensions = (".jpg", ".jpeg")
+        else:
+            roots = self.app.recording_folders()
+            keys = ("video_highlighted_path", "video_path", "video_raw_path")
+            extensions = (".mp4",)
+        for key in keys:
+            path = entry.get(key)
+            if not isinstance(path, str) or not path.lower().endswith(extensions):
+                continue
+            try:
+                candidate = os.path.realpath(path)
+                if not candidate.lower().endswith(extensions):
+                    continue
+                if not any(os.path.normcase(os.path.dirname(candidate)) == os.path.normcase(os.path.realpath(root))
+                           for root in roots):
+                    continue
+                if os.path.isfile(candidate) and (snapshot or os.path.getsize(candidate) > 1024):
+                    return candidate
+            except (OSError, ValueError):
+                continue
+        return None
 
-        if not target_path and hasattr(mgr, "snapshot_dir") and os.path.exists(mgr.snapshot_dir):
-            for f in os.listdir(mgr.snapshot_dir):
-                if unique_id in f and f.lower().endswith(".jpg"):
-                    target_path = os.path.join(mgr.snapshot_dir, f)
-                    break
-
-        if not target_path or not os.path.exists(target_path):
+    def _serve_alert_image(self, unique_id: str):
+        path = self._alert_media(unique_id, snapshot=True)
+        if not path:
             self.send_error(404, "Snapshot not found")
             return
-
         try:
-            with open(target_path, "rb") as f:
-                data = f.read()
-            self.send_response(200)
-            self.send_header("Content-Type", "image/jpeg")
-            self.send_header("Content-Length", str(len(data)))
-            self.send_header("Cache-Control", "private, no-store")
-            self.end_headers()
-            self.wfile.write(data)
-        except Exception as e:
-            self.send_error(500, f"Error reading snapshot: {e}")
+            with open(path, "rb") as image:
+                data = image.read(16 * 1024 * 1024 + 1)
+        except OSError:
+            self.send_error(404, "Snapshot unavailable")
+            return
+        if len(data) > 16 * 1024 * 1024:
+            self.send_error(413, "Snapshot too large")
+            return
+        self.send_response(200)
+        self.send_header("Content-Type", "image/jpeg")
+        self.send_header("Content-Length", str(len(data)))
+        self.send_header("Cache-Control", "private, no-store")
+        self.end_headers()
+        self.wfile.write(data)
 
     def _serve_alert_video(self, unique_id: str):
-        mgr = getattr(self.app.main_window, "alert_manager", None)
-        if not mgr:
-            self.send_error(404, "AlertManager not active")
+        path = self._alert_media(unique_id)
+        if not path:
+            self.send_error(404, "Alert video unavailable")
             return
-
-        target_path = None
-        with mgr.lock:
-            for a in mgr.alerts_list:
-                if a.get("unique_id") == unique_id:
-                    for key in ["video_highlighted_path", "video_path", "video_raw_path"]:
-                        vp = a.get(key)
-                        if vp and os.path.exists(vp) and os.path.getsize(vp) > 1024:
-                            target_path = vp
-                            break
-                    if target_path:
-                        break
-
-        if not target_path and hasattr(mgr, "recording_dir") and os.path.exists(mgr.recording_dir):
-            for f in os.listdir(mgr.recording_dir):
-                if unique_id in f and f.lower().endswith(".mp4"):
-                    p = os.path.join(mgr.recording_dir, f)
-                    if os.path.getsize(p) > 1024:
-                        target_path = p
-                        break
-
-        if not target_path or not os.path.exists(target_path):
-            self.send_error(404, "Alert video not found or not finalized yet")
-            return
-
-        self._serve_video_file(target_path)
+        self._serve_video_file(path)
 
     def _serve_qr_code(self):
         url = self.app.get_local_url()
@@ -2583,26 +2609,18 @@ class WebStreamingServer:
         mgr = getattr(self.main_window, "alert_manager", None)
         if not mgr:
             return []
+        fields = ("id", "unique_id", "camera_name", "lens", "label", "confidence",
+                  "description", "trigger_reason", "timestamp", "time_short", "video_ready", "video_recording")
         with mgr.lock:
-            result = []
-            for a in mgr.alerts_list[:limit]:
-                entry = dict(a)
-                uid = entry.get("unique_id", "")
-                if uid:
-                    entry["snapshot_url"] = f"/api/alert_image/{uid}"
-                    has_vid = False
-                    for key in ["video_highlighted_path", "video_path", "video_raw_path"]:
-                        vp = entry.get(key)
-                        if vp and os.path.exists(vp) and os.path.getsize(vp) > 1024:
-                            has_vid = True
-                            break
-                    if has_vid or entry.get("video_ready"):
-                        entry["video_url"] = f"/api/alert_video/{uid}"
-                        entry["has_video"] = True
-                    else:
-                        entry["has_video"] = False
-                result.append(entry)
-            return result
+            result = [{k: a[k] for k in fields if k in a} for a in mgr.alerts_list[:limit]]
+        for entry in result:
+            identifier = entry.get("id") or entry.get("unique_id")
+            if identifier:
+                key = urllib.parse.quote(str(identifier), safe="")
+                entry["snapshot_url"] = f"/api/alert_image/{key}"
+                entry["video_url"] = f"/api/alert_video/{key}"
+                entry["has_video"] = bool(entry.get("video_ready"))
+        return result
 
     def handle_recording(self, stream_id: str, action: str = "toggle") -> Tuple[bool, str, Dict[str, Any]]:
         """Starts, stops, or checks MP4 recording for a camera stream."""
@@ -2620,6 +2638,8 @@ class WebStreamingServer:
         if action == "start":
             if not worker.is_recording:
                 worker.start_recording()
+            if not worker.is_recording:
+                return False, "Recording could not start. Check storage and camera status.", {"id": stream_id, "is_recording": False, "elapsed": 0}
             return True, f"Recording started for {stream_id}", {
                 "id": stream_id,
                 "is_recording": True,
@@ -2728,12 +2748,22 @@ class WebStreamingServer:
 
     def get_recordings_list(self) -> List[Dict[str, Any]]:
         recs = []
-        for folder in ["recordings", os.path.join("recordings", "alarms")]:
+        seen = set()
+        for folder in self.recording_folders():
             if os.path.exists(folder):
-                for f in os.listdir(folder):
+                try:
+                    entries = os.listdir(folder)
+                except OSError:
+                    continue
+                for f in entries:
                     if f.lower().endswith(".mp4") and not f.startswith("tmp_") and not f.startswith(".tmp"):
                         p = os.path.join(folder, f)
                         try:
+                            # Do not advertise symlinks/junctions outside storage.
+                            if os.path.commonpath([os.path.realpath(folder), os.path.realpath(p)]) != os.path.realpath(folder):
+                                continue
+                            if f in seen or not os.path.isfile(p):
+                                continue
                             stat = os.stat(p)
                             sz_mb = round(stat.st_size / (1024 * 1024), 1)
                             dt_str = datetime.fromtimestamp(stat.st_mtime).strftime("%Y-%m-%d %H:%M:%S")
@@ -2744,10 +2774,18 @@ class WebStreamingServer:
                                 "mtime": stat.st_mtime,
                                 "url": f"/api/recording_file?file={urllib.parse.quote(f)}"
                             })
+                            seen.add(f)
                         except Exception:
                             pass
         recs.sort(key=lambda x: x["mtime"], reverse=True)
         return recs[:100]
+
+    def recording_folders(self):
+        settings = getattr(self.main_window, "app_settings", {})
+        root = os.path.realpath(settings.get("recording_dir") or "recordings")
+        manager = getattr(self.main_window, "alert_manager", None)
+        alarms = os.path.realpath(getattr(manager, "recording_dir", None) or os.path.join(root, "alarms"))
+        return list(dict.fromkeys((root, alarms)))
 
     def clear_all_alerts(self) -> bool:
         mgr = getattr(self.main_window, "alert_manager", None)

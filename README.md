@@ -12,7 +12,7 @@ A desktop viewer for RTSP/ONVIF IP cameras, with motion alerts, optional on-devi
 
 Your support helps fund continued development, improvements and bug fixes. Thank you!
 
-[**Download for Windows**](https://github.com/SKIZZOO/CCTVPanelView/releases/latest) Â· [Features](#what-you-can-do) Â· [Quick start](#install-the-windows-release) Â· [Security](#security-and-privacy) Â· [2.3.6 readable phone attachments](docs/RELEASE-2.3.6.md)
+[**Download for Windows**](https://github.com/SKIZZOO/CCTVPanelView/releases/latest) Â· [Features](#what-you-can-do) Â· [Quick start](#install-the-windows-release) Â· [Security](#security-and-privacy) Â· [2.3.7 privacy and reliability](docs/RELEASE-2.3.7.md)
 
 ![Windows 10 and 11](https://img.shields.io/badge/Windows-10%20%7C%2011-0078d4)
 ![Python 3.11+](https://img.shields.io/badge/Python-3.11%2B-3776ab)
@@ -36,16 +36,9 @@ CCTVPanelView is designed for trusted home and small-site networks. Camera compa
 
 ### Desktop setup and camera management
 
-<table>
-<tr>
-<td width="50%"><img src="docs/screenshots/first_time_setup_prompt.png" alt="First launch setup choices"><br><sub>Choose initial setup tasks at first launch.</sub></td>
-<td width="50%"><img src="docs/screenshots/wizard_add_camera.png" alt="Add camera wizard"><br><sub>Add a camera and enter its connection details.</sub></td>
-</tr>
-<tr>
-<td width="50%"><img src="docs/screenshots/camera_quick_assign.png" alt="Camera quick assignment"><br><sub>Assign a configured camera to a video tile.</sub></td>
-<td width="50%"><img src="docs/screenshots/installer_welcome.png" alt="Windows installer welcome"><br><sub>Install the packaged Windows application.</sub></td>
-</tr>
-</table>
+![Camera setup wizard](docs/screenshots/wizard_add_camera.png)
+
+Use the wizard to add a camera, then select an empty tile to assign its stream.
 
 ### Settings
 

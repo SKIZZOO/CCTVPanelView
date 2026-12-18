@@ -108,6 +108,9 @@ class NtfyTransportTests(unittest.TestCase):
 
     def test_server_rejection_and_invalid_success_bodies_are_not_reported_as_success(self):
         for status in (401, 403, 429, 500):
+            # Each response models an independent server failure. A real 429
+            # now pauses subsequent attempts on the same dispatcher.
+            self.dispatcher._ntfy_retry_at = 0
             error = urllib.error.HTTPError("https://ntfy.sh/secret-topic", status, "no", {}, None)
             with patch("core.notification_dispatcher.urllib.request.urlopen", side_effect=error):
                 ok, message = self.dispatcher.send_test_notification("ntfy")
@@ -115,6 +118,7 @@ class NtfyTransportTests(unittest.TestCase):
             self.assertIn(str(status), message)
             self.assertNotIn("secret-topic", message)
         for response in (b"<html>proxy login</html>", b'{}', b'{"event":"keepalive","id":"fixture"}'):
+            self.dispatcher._ntfy_retry_at = 0
             with patch("core.notification_dispatcher.urllib.request.urlopen", return_value=Response(response)):
                 ok, _ = self.dispatcher.send_test_notification("ntfy")
             self.assertFalse(ok)

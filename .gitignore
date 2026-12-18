@@ -60,3 +60,14 @@ env/
 *.swo
 .DS_Store
 Thumbs.db
+
+# Private profiles and generated diagnostics
+config-backups/
+cameras_config.json.*
+cameras_config*.bak
+alerts_history.json
+camera-diagnostics.json
+.env
+.env.*
+*.pem
+*.key

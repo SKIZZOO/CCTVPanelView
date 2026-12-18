@@ -109,6 +109,11 @@ class NotificationDispatcher:
         self.settings: Dict[str, Any] = settings or {}
         self._last_alert_sent_times: Dict[str, float] = {}
         self._lock = threading.Lock()
+        # Admission happens before creating a thread, including clips waiting
+        # for the single encoder slot. An outage cannot accumulate workers.
+        self._delivery_slots = threading.BoundedSemaphore(4)
+        self._video_slots = threading.BoundedSemaphore(2)
+        self._ntfy_retry_at = 0.0
         self.lan_ip = get_local_lan_ip()
 
     def update_settings(self, new_settings: Dict[str, Any]):
@@ -180,23 +185,42 @@ class NotificationDispatcher:
             return
 
         stream_id = alert_entry.get("stream_id", "default")
-        now = time.time()
+        now = time.monotonic()
 
         with self._lock:
-            last_time = self._last_alert_sent_times.get(stream_id, 0.0)
+            last_time = self._last_alert_sent_times.get(stream_id, float("-inf"))
             if now - last_time < self.cooldown_sec:
                 # Suppress spam within cooldown window for this stream
                 return
             self._last_alert_sent_times[stream_id] = now
 
-        # Launch dispatch in background thread
-        thread = threading.Thread(
-            target=self._dispatch_worker,
-            args=(alert_entry.copy(),),
-            daemon=True,
-            name=f"Notify-{stream_id}"
-        )
-        thread.start()
+        accepted = False
+        try:
+            accepted = self._start_delivery(self._dispatch_worker, alert_entry, f"Notify-{stream_id}")
+            return accepted
+        finally:
+            if not accepted:
+                with self._lock:
+                    if self._last_alert_sent_times.get(stream_id) == now:
+                        self._last_alert_sent_times[stream_id] = last_time
+
+    def _start_delivery(self, worker, alert_entry, name, slots=None):
+        slots = slots or self._delivery_slots
+        entry = alert_entry.copy()
+        if not slots.acquire(blocking=False):
+            print("[Notifier] Delivery capacity reached; notification skipped. Recording remains local.")
+            return False
+        def run():
+            try:
+                worker(entry)
+            finally:
+                slots.release()
+        try:
+            threading.Thread(target=run, daemon=True, name=name).start()
+        except Exception:
+            slots.release()
+            raise
+        return True
 
     def send_video_alert(self, alert_entry: Dict[str, Any]):
         """Dispatches recorded MP4 video clip to phone once encoding is complete."""
@@ -208,13 +232,7 @@ class NotificationDispatcher:
             return
 
         stream_id = alert_entry.get("stream_id", "default")
-        thread = threading.Thread(
-            target=self._dispatch_video_worker,
-            args=(alert_entry.copy(),),
-            daemon=True,
-            name=f"NotifyVideo-{stream_id}"
-        )
-        thread.start()
+        return self._start_delivery(self._dispatch_video_worker, alert_entry, f"NotifyVideo-{stream_id}", self._video_slots)
 
     def _dispatch_worker(self, alert_entry: Dict[str, Any]):
         """Runs on background thread; executes HTTP requests with short timeouts."""
@@ -240,7 +258,7 @@ class NotificationDispatcher:
                 print(f"[Notifier] Failed reading snapshot file: {e}")
 
         # 1. ntfy.sh Mobile Push
-        if self.ntfy_enabled and self.ntfy_topic:
+        if self.ntfy_enabled and self.ntfy_topic and time.monotonic() >= self._ntfy_retry_at:
             try:
                 snap_fn = attachment_name(cam_name, label, alert_entry.get("timestamp"), snapshot=True)
                 self._send_ntfy(cam_name, label, conf, desc, time_str, trigger_reason, snap_bytes, snap_filename=snap_fn)
@@ -292,7 +310,7 @@ class NotificationDispatcher:
         filename = os.path.basename(video_path)
 
         # 1. ntfy.sh Video Push
-        if self.ntfy_enabled and self.ntfy_topic:
+        if self.ntfy_enabled and self.ntfy_topic and time.monotonic() >= self._ntfy_retry_at:
             try:
                 if self.settings.get("ntfy_video_delivery", "preview") == "google_drive_folder":
                     folder = self.settings.get("ntfy_google_drive_local_folder", "").strip()
@@ -315,7 +333,8 @@ class NotificationDispatcher:
             except Exception as e:
                 print("[Notifier] ntfy video push error: " + self.ntfy_error_message(e))
                 try:
-                    if self.is_phone_enabled and self.notify_video_enabled and self.should_notify_label(label, alert_entry):
+                    if (time.monotonic() >= self._ntfy_retry_at and self.is_phone_enabled
+                            and self.notify_video_enabled and self.should_notify_label(label, alert_entry)):
                         self._publish_ntfy("Video delivery unavailable", "The recording is saved on your PC. " + self.ntfy_error_message(e), "movie_camera,warning")
                 except Exception as fallback_error:
                     print("[Notifier] ntfy fallback error: " + self.ntfy_error_message(fallback_error))
@@ -364,6 +383,8 @@ class NotificationDispatcher:
 
     def _publish_ntfy(self, title, message, tags, attachment=None, filename=None, timeout=10, priority="high", drive_folder_url=None):
         from urllib.parse import quote
+        if time.monotonic() < self._ntfy_retry_at:
+            raise ValueError("ntfy is rate limited; delivery is paused until its retry window ends.")
         topic = self.ntfy_topic
         if not topic:
             raise ValueError("Set the ntfy topic subscribed on your phone.")
@@ -386,8 +407,26 @@ class NotificationDispatcher:
         else:
             headers["Content-Type"] = "text/plain; charset=utf-8"
         request = urllib.request.Request(url, data=body, headers=headers, method=method)
-        with urllib.request.urlopen(request, timeout=timeout, context=verified_tls_context()) as response:
-            raw = response.read(128 * 1024 + 1)
+        try:
+            with urllib.request.urlopen(request, timeout=timeout, context=verified_tls_context()) as response:
+                raw = response.read(128 * 1024 + 1)
+        except urllib.error.HTTPError as error:
+            if error.code == 429:
+                from email.utils import parsedate_to_datetime
+                retry = error.headers.get("Retry-After", "60") if error.headers else "60"
+                try:
+                    delay = float(retry)
+                except (TypeError, ValueError):
+                    try:
+                        delay = parsedate_to_datetime(retry).timestamp() - time.time()
+                    except (TypeError, ValueError, OverflowError):
+                        delay = 60.0
+                import math
+                if not math.isfinite(delay):
+                    delay = 60.0
+                with self._lock:
+                    self._ntfy_retry_at = max(self._ntfy_retry_at, time.monotonic() + min(86400, max(60, delay)))
+            raise
         if len(raw) > 128 * 1024:
             raise ValueError("ntfy returned an oversized delivery response.")
         try:
